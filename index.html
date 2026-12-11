@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShiftStudy</title>
+<style>
+:root { font: 16px/1.55 system-ui,sans-serif; color:#192a23; background:#f4f6ee; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; }
+header { padding:2.3rem max(1rem,calc((100vw - 52rem)/2)); background:#173e33; color:#fff; }
+h1,h2,h3,p { margin:0 0 .8rem; }
+h1 { font-size:clamp(2.2rem,6vw,3.5rem); line-height:1.1; }
+main { max-width:54rem; margin:auto; padding:1.2rem 1rem 3rem; }
+nav { display:flex; flex-wrap:wrap; gap:.5rem; margin:1rem 0; }
+section,.intro { background:#fff; border:1px solid #ccd8ce; border-radius:1rem; padding:clamp(1rem,4vw,2rem); }
+button,input,select { font:inherit; }
+button { cursor:pointer; border:1px solid #416356; border-radius:.55rem; padding:.55rem .85rem; color:#173e33; background:#fff; }
+button.primary,button[aria-current="step"] { background:#173e33; color:#fff; }
+button:disabled { cursor:default; opacity:.55; }
+:focus-visible { outline:3px solid #2368b1; outline-offset:3px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap:.8rem; }
+label { display:block; font-weight:650; }
+input,select { display:block; width:100%; min-width:0; padding:.55rem; border:1px solid #718579; border-radius:.45rem; background:#fff; color:#192a23; }
+.actions { display:flex; flex-wrap:wrap; gap:.6rem; margin:1rem 0; }
+ul { list-style:none; padding:0; margin:1rem 0; }
+li { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; padding:.6rem 0; border-bottom:1px solid #dce5db; }
+.result { background:#eaf3e7; border-left:4px solid #416356; padding:1rem; }
+.result p:last-child { margin-bottom:0; }
+small { display:block; }
+</style>
+</head>
+<body>
+<header><h1>ShiftStudy</h1><p>Find study time around work, classes and everything else.</p></header>
+<main>
+<div class="intro">
+<p>Add times you can study and the commitments that block them. ShiftStudy looks for one continuous session that ends by your deadline.</p>
+<button type="button" id="load-demo">Load fictional example</button>
+<small id="demo-status" role="status"></small>
+</div>
+<nav aria-label="Planner steps">
+<button data-screen="availability" aria-current="step">Availability</button>
+<button data-screen="assignment">Assignment</button>
+<button data-screen="plan">Study plan</button>
+<button data-screen="replan">Replan</button>
+</nav>
+<section id="availability" aria-labelledby="availability-title">
+<h2 tabindex="-1" id="availability-title">Availability and commitments</h2>
+<p>Enter a study window first, then add shifts, travel or other commitments.</p>
+<form id="period-form">
+<div class="grid">
+<label>Period type<select id="type"><option>Study window</option><option>Work shift</option><option>Class</option><option>Personal time</option></select></label>
+<label>Starts<input type="datetime-local" id="start" required></label>
+<label>Ends<input type="datetime-local" id="end" required></label>
+</div>
+<div class="actions"><button class="primary" type="submit" id="save-period">Add period</button><button type="button" id="cancel-edit" hidden>Cancel edit</button></div>
+<p id="period-status" role="status"></p>
+</form>
+<h3>Your periods</h3>
+<ul id="periods"></ul>
+<button data-screen="assignment">Next: Assignment</button>
+</section>
+<section id="assignment" aria-labelledby="assignment-title" hidden>
+<h2 tabindex="-1" id="assignment-title">Assignment</h2>
+<form id="task-form">
+<div class="grid">
+<label>Assignment name<input id="name" maxlength="100" required></label>
+<label>Next task<input id="task" maxlength="120" required></label>
+<label>Deadline<input id="deadline" type="datetime-local" required></label>
+<label>Task duration in minutes<input id="duration" type="number" min="1" max="1440" step="1" required></label>
+</div>
+<div class="actions"><button class="primary" type="submit">Find a study session</button></div>
+<p id="task-status" role="status"></p>
+</form>
+</section>
+<section id="plan" aria-labelledby="plan-title" hidden>
+<h2 tabindex="-1" id="plan-title">Study plan</h2>
+<div class="result" id="result" role="status"></div>
+<div class="actions">
+<button class="primary" type="button" id="accept" hidden>Accept session</button>
+<button data-screen="replan">Replan</button>
+</div>
+</section>
+<section id="replan" aria-labelledby="replan-title" hidden>
+<h2 tabindex="-1" id="replan-title">Replan a session</h2>
+<p id="current-session"></p>
+<div class="actions">
+<button data-screen="availability">Edit availability or shifts</button>
+<button type="button" id="missed">I missed this session</button>
+<button class="primary" data-screen="plan">Check updated plan</button>
+</div>
+<div class="actions" id="example-actions" hidden>
+<button type="button" id="example-shift">Example: shift changes</button>
+<button type="button" id="example-travel">Example: add travel time</button>
+</div>
+</section>
+<p><small>Times use your device’s local time. Entries stay in this tab and clear when you reload.</small></p>
+</main>
+<script>
+"use strict";
+
+const minute = 60_000;
+const byId = id => document.getElementById(id);
+const sections = [...document.querySelectorAll("main > section")];
+const periodForm = byId("period-form");
+const taskForm = byId("task-form");
+let periods = [];
+let editing = null;
+let accepted = null;
+let suggestion = null;
+let missedUntil = 0;
+let example = null;
+
+function merge(ranges) {
+  const merged = [];
+  for (const range of [...ranges].sort((a, b) => a.start - b.start)) {
+    const last = merged.at(-1);
+    if (last && range.start <= last.end) {
+      last.end = Math.max(last.end, range.end);
+    } else {
+      merged.push({start: range.start, end: range.end});
+    }
+  }
+  return merged;
+}
+
+function findSession(windows, blocks, earliest, deadline, duration) {
+  const busy = merge(blocks);
+  let longest = 0;
+  for (const window of merge(windows)) {
+    let cursor = Math.max(earliest, window.start);
+    const limit = Math.min(deadline, window.end);
+    if (cursor >= limit) continue;
+    for (const block of busy) {
+      if (block.end <= cursor) continue;
+      if (block.start >= limit) break;
+      const gap = block.start - cursor;
+      if (gap >= duration) return {session: {start: cursor, end: cursor + duration}, longest};
+      longest = Math.max(longest, gap);
+      cursor = Math.max(cursor, block.end);
+      if (cursor >= limit) break;
+    }
+    const gap = limit - cursor;
+    if (gap >= duration) return {session: {start: cursor, end: cursor + duration}, longest};
+    longest = Math.max(longest, gap);
+  }
+  return {session: null, longest};
+}
+
+function inputTime(id) {
+  return new Date(byId(id).value).getTime();
+}
+
+function localValue(time) {
+  const date = new Date(time);
+  return new Date(time - date.getTimezoneOffset() * minute).toISOString().slice(0, 16);
+}
+
+function displayTime(time) {
+  return new Intl.DateTimeFormat("en-GB", {
+    weekday: "short", day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).format(time);
+}
+
+function span(period) {
+  return displayTime(period.start) + " to " + displayTime(period.end);
+}
+
+function resetEdit() {
+  editing = null;
+  periodForm.reset();
+  byId("save-period").textContent = "Add period";
+  byId("cancel-edit").hidden = true;
+}
+
+function renderPeriods() {
+  const list = byId("periods");
+  list.replaceChildren();
+  if (!periods.length) {
+    const item = document.createElement("li");
+    item.textContent = "No periods added yet.";
+    list.append(item);
+  }
+  for (const period of [...periods].sort((a,b) => a.start - b.start)) {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = period.type + " · " + span(period);
+    const actions = document.createElement("span");
+    for (const action of ["Edit", "Remove"]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = action;
+      button.setAttribute("aria-label", action + " " + label.textContent);
+      button.addEventListener("click", () => {
+        if (action === "Edit") {
+          editing = period;
+          byId("type").value = period.type;
+          byId("start").value = localValue(period.start);
+          byId("end").value = localValue(period.end);
+          byId("save-period").textContent = "Save changes";
+          byId("cancel-edit").hidden = false;
+          byId("type").focus();
+        } else {
+          periods = periods.filter(entry => entry !== period);
+          if (editing === period) resetEdit();
+          renderPeriods();
+          byId("save-period").focus();
+          byId("period-status").textContent = "Period removed.";
+        }
+      });
+      actions.append(button, " ");
+    }
+    item.append(label, actions);
+    list.append(item);
+  }
+}
+
+function readTask() {
+  const name = byId("name").value.trim();
+  const task = byId("task").value.trim();
+  const deadline = inputTime("deadline");
+  const duration = byId("duration").valueAsNumber;
+  if (!name || !task || !Number.isFinite(deadline) || !Number.isInteger(duration) ||
+      duration < 1 || duration > 1440) return null;
+  return {name, task, deadline, duration};
+}
+
+function updatePlan() {
+  const result = byId("result");
+  const accept = byId("accept");
+  result.replaceChildren();
+  accept.hidden = true;
+  const task = readTask();
+  const addLine = (text, element = "p") => {
+    const line = document.createElement(element);
+    line.textContent = text;
+    result.append(line);
+  };
+  if (!task) {
+    suggestion = null;
+    addLine("Enter an assignment, deadline and task duration first.");
+    return;
+  }
+  const windows = periods.filter(period => period.type === "Study window");
+  const blocks = periods.filter(period => period.type !== "Study window");
+  const earliest = Math.max(Math.ceil(Date.now() / minute) * minute, missedUntil);
+  const duration = task.duration * minute;
+  const outcome = findSession(windows, blocks, earliest, task.deadline, duration);
+  suggestion = outcome.session;
+  addLine(task.name, "h3");
+  addLine(task.task + " · " + task.duration + " minutes · Due " + displayTime(task.deadline));
+  if (accepted) {
+    const sameTask = accepted.name === task.name && accepted.task === task.task;
+    const stillFits = sameTask && accepted.end - accepted.start === duration &&
+      accepted.end <= task.deadline && accepted.start >= missedUntil && accepted.end > Date.now() &&
+      merge(windows).some(window => window.start <= accepted.start && window.end >= accepted.end) &&
+      !blocks.some(block => block.start < accepted.end && block.end > accepted.start);
+    if (stillFits) {
+      addLine("Accepted session · " + span(accepted));
+      return;
+    }
+    addLine("The previously accepted session is no longer valid. Check the current options below.");
+    accepted = null;
+  }
+  if (suggestion) {
+    addLine("Suggested session · " + span(suggestion));
+    addLine("This is the earliest continuous slot that fits your study windows, commitments and deadline.");
+    accept.hidden = false;
+  } else {
+    addLine("No suitable study session fits.");
+    addLine("This task needs " + task.duration + " continuous minutes. Your longest eligible gap is " +
+      Math.floor(outcome.longest / minute) + " minutes. Adjust your study windows or revise the task duration.");
+  }
+}
+
+function showScreen(id) {
+  for (const section of sections) section.hidden = section.id !== id;
+  for (const button of document.querySelectorAll("nav button")) {
+    if (button.dataset.screen === id) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
+  }
+  if (id === "plan") updatePlan();
+  if (id === "replan") {
+    updatePlan();
+    const current = accepted || suggestion;
+    byId("current-session").textContent = current ? "Current session · " + span(current) : "There is no current session.";
+    byId("missed").disabled = !current;
+    byId("example-actions").hidden = !example;
+    byId("example-shift").disabled = !example || example.shiftAdded;
+    byId("example-travel").disabled = !example || !example.shiftAdded || example.travelAdded;
+  }
+  byId(id).querySelector("h2").focus();
+}
+
+for (const button of document.querySelectorAll("[data-screen]")) {
+  button.addEventListener("click", () => showScreen(button.dataset.screen));
+}
+
+periodForm.addEventListener("submit", event => {
+  event.preventDefault();
+  const start = inputTime("start");
+  const end = inputTime("end");
+  const status = byId("period-status");
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    status.textContent = "Choose an end date and time after the start.";
+    return;
+  }
+  const period = {type: byId("type").value, start, end};
+  const updated = Boolean(editing);
+  if (editing) Object.assign(editing, period);
+  else periods.push(period);
+  resetEdit();
+  renderPeriods();
+  status.textContent = updated ? "Changes saved." : "Period added.";
+});
+
+byId("cancel-edit").addEventListener("click", resetEdit);
+
+taskForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!readTask()) {
+    byId("task-status").textContent = "Enter a task name, assignment name, deadline and duration.";
+    return;
+  }
+  byId("task-status").textContent = "";
+  showScreen("plan");
+});
+
+for (const field of [byId("name"), byId("task"), byId("deadline"), byId("duration")]) {
+  field.addEventListener("input", () => {
+    accepted = null;
+    suggestion = null;
+    missedUntil = 0;
+  });
+}
+
+byId("accept").addEventListener("click", () => {
+  updatePlan();
+  const task = readTask();
+  if (!task || !suggestion) return;
+  accepted = {...suggestion, name: task.name, task: task.task};
+  showScreen("plan");
+});
+
+byId("missed").addEventListener("click", () => {
+  const current = accepted || suggestion;
+  if (!current) return;
+  missedUntil = Math.max(missedUntil, current.end);
+  accepted = null;
+  showScreen("plan");
+});
+
+byId("load-demo").addEventListener("click", () => {
+  if ((periods.length || byId("name").value) && !window.confirm("Replace the current entries with the fictional example?")) return;
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const at = (hour, mins = 0) => new Date(
+    tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), hour, mins
+  ).getTime();
+  example = {start: at(13), shiftEnd: at(16), travelEnd: at(16, 30), deadline: at(17)};
+  periods = [{type: "Study window", start: example.start, end: example.deadline}];
+  accepted = null;
+  missedUntil = 0;
+  resetEdit();
+  renderPeriods();
+  byId("period-status").textContent = "";
+  byId("name").value = "Venture report";
+  byId("task").value = "Draft the launch section";
+  byId("deadline").value = localValue(example.deadline);
+  byId("duration").value = 60;
+  byId("demo-status").textContent = "Example loaded. Open Replan to try a shift change.";
+  showScreen("plan");
+});
+
+byId("example-shift").addEventListener("click", () => {
+  periods.push({type: "Work shift", start: example.start, end: example.shiftEnd});
+  example.shiftAdded = true;
+  renderPeriods();
+  showScreen("plan");
+});
+
+byId("example-travel").addEventListener("click", () => {
+  periods.push({type: "Personal time", start: example.shiftEnd, end: example.travelEnd});
+  example.travelAdded = true;
+  renderPeriods();
+  showScreen("plan");
+});
+
+renderPeriods();
+</script>
+</body>
+</html>
